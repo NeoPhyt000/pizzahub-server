@@ -1,0 +1,27 @@
+{
+  "name": "pizzahub-server",
+  "version": "1.0.0",
+  "description": "echo \"# pizzahub-server\" >> README.md\r git init\r git add README.md\r git commit -m \"first commit\"\r git branch -M main\r git remote add origin https://github.com/NeoPhyt000/pizzahub-server.git\r git push -u origin main",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NeoPhyt000/pizzahub-server.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/NeoPhyt000/pizzahub-server/issues"
+  },
+  "homepage": "https://github.com/NeoPhyt000/pizzahub-server#readme",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "mongodb": "^7.10.0"
+  }
+}
