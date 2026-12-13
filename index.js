@@ -1,12 +1,13 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import jwt from "jsonwebtoken";
 import { MongoClient, ObjectId } from "mongodb";
 import { z, ZodError } from "zod";
-import jwt from "jsonwebtoken";
 
-
-
+/* =====================================================
+   CONSTANTS
+===================================================== */
 const CATEGORIES = [
   "Classic Pizzas",
   "Vegetarian Pizzas",
@@ -17,13 +18,16 @@ const CATEGORIES = [
 ];
 const ROLES = ["vendor", "customer", "admin"];
 const ITEM_STATUSES = ["pending", "approved", "rejected", "inactive"];
+// An item uses a slot of the free plan while it is pending or approved
 const ACTIVE_ITEM_STATUSES = ["pending", "approved"];
 const ORDER_STATUSES = ["pending", "accepted", "rejected", "cancelled"];
 const FREE_ACTIVE_LIMIT = 3;
+// Better Auth stores its user model here (the client sets user.modelName = "users")
 const USERS = "users";
 
-
-
+/* =====================================================
+   DATABASE
+===================================================== */
 let db = null;
 let connecting = null;
 
@@ -54,7 +58,7 @@ function collections() {
   };
 }
 
-
+// Works for a long running server and for serverless (Vercel)
 async function ensureDb(req, res, next) {
   try {
     await connectDB();
@@ -64,7 +68,9 @@ async function ensureDb(req, res, next) {
   }
 }
 
-
+/* =====================================================
+   ERRORS, ASYNC HANDLER, VALIDATION
+===================================================== */
 class ApiError extends Error {
   constructor(status, message, code) {
     super(message);
@@ -73,10 +79,10 @@ class ApiError extends Error {
   }
 }
 
-
+// Forwards errors from async route handlers to the error middleware
 const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
-
+// Validates req[source] with a zod schema. Empty-string query params are ignored.
 const validate =
   (schema, source = "body") =>
   (req, res, next) => {
@@ -115,9 +121,10 @@ function errorHandler(err, req, res, next) {
   });
 }
 
-
-
-
+/* =====================================================
+   HELPERS
+===================================================== */
+// Malformed ids become a clean 404 instead of a crash
 function toObjectId(id, message = "Not found") {
   if (typeof id !== "string" || !/^[a-f0-9]{24}$/i.test(id)) throw new ApiError(404, message);
   return new ObjectId(id);
@@ -138,8 +145,7 @@ function isPremium(user) {
   );
 }
 
-
-
+// Never send the raw database document to the client
 function sanitizeUser(user) {
   if (!user) return null;
   return {
@@ -157,14 +163,52 @@ function sanitizeUser(user) {
   };
 }
 
-
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function pageMeta(total, page, limit) {
   return { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) };
 }
 
+async function activeItemCount(vendorId) {
+  const { menuItems } = collections();
+  return menuItems.countDocuments({ vendorId, status: { $in: ACTIVE_ITEM_STATUSES } });
+}
 
+// When Premium lapses, keep the oldest 3 active items and deactivate the rest
+async function enforceFreeLimit(user) {
+  if (isPremium(user)) return;
+  const { menuItems } = collections();
+  const active = await menuItems
+    .find({ vendorId: user._id, status: { $in: ACTIVE_ITEM_STATUSES } }, { projection: { _id: 1 } })
+    .sort({ createdAt: 1 })
+    .toArray();
+  if (active.length <= FREE_ACTIVE_LIMIT) return;
+  const extra = active.slice(FREE_ACTIVE_LIMIT).map((i) => i._id);
+  await menuItems.updateMany({ _id: { $in: extra } }, { $set: { status: "inactive", deactivatedByPlan: true } });
+}
+
+// Free vendors can hold at most 3 active items; Premium is unlimited
+async function assertSlotAvailable(user) {
+  if (isPremium(user)) return;
+  const count = await activeItemCount(user._id);
+  if (count >= FREE_ACTIVE_LIMIT) {
+    throw new ApiError(
+      403,
+      `Free plan allows up to ${FREE_ACTIVE_LIMIT} active menu items. Upgrade to Premium to add more.`,
+      "PLAN_LIMIT"
+    );
+  }
+}
+
+/* =====================================================
+   AUTH MIDDLEWARE
+===================================================== */
+/**
+ * 1. Reads "Authorization: Bearer <jwt>"
+ * 2. Verifies signature + expiry (HS256, issuer "pizzahub")  -> 401 if missing / invalid / expired
+ * 3. Loads the user from MongoDB (role + isBlocked come from the DB, never from the token)
+ * 4. Rejects blocked accounts                                 -> 403
+ */
 const verifyToken = asyncHandler(async (req, res, next) => {
   const [scheme, token] = (req.headers.authorization || "").split(" ");
   if (scheme !== "Bearer" || !token) throw new ApiError(401, "Authentication required", "NO_TOKEN");
@@ -186,7 +230,7 @@ const verifyToken = asyncHandler(async (req, res, next) => {
   next();
 });
 
-
+// Usage: router.get("/x", verifyToken, requireRole("vendor"), handler)
 const requireRole =
   (...roles) =>
   (req, res, next) => {
@@ -197,8 +241,9 @@ const requireRole =
     next();
   };
 
-
-
+/* =====================================================
+   APP SETUP
+===================================================== */
 const app = express();
 app.set("trust proxy", 1);
 
@@ -223,18 +268,21 @@ app.use(express.json({ limit: "1mb" }));
 
 app.get("/", (req, res) => res.json({ name: "PizzaHub API", status: "ok" }));
 
+// Every /api route gets a ready database connection (needed for Vercel)
 app.use("/api", ensureDb);
 
+/* =====================================================
+   ROUTES  >>> NEW ROUTES GO BELOW THIS LINE <<<
+===================================================== */
 
-
+/* ---------- users ---------- */
 const usersRouter = express.Router();
 
 usersRouter.get("/me", verifyToken, (req, res) => res.json({ success: true, user: sanitizeUser(req.user) }));
 
 app.use("/api/users", usersRouter);
 
-
-
+/* ---------- menu ---------- */
 const menuRouter = express.Router();
 
 const vendorStages = (requireVendor) => [
@@ -273,7 +321,7 @@ const shapeStage = {
   },
 };
 
-
+// Items of blocked vendors never show publicly
 const notBlocked = { $match: { "vendor.isBlocked": { $ne: true } } };
 
 const SORTS = {
@@ -294,7 +342,28 @@ const menuListQuery = z.object({
   limit: z.coerce.number().int().min(1).max(48).default(12),
 });
 
+// Images must come from the ImgBB uploader
+const imgbbUrl = z
+  .string()
+  .url()
+  .refine((u) => {
+    try {
+      return new URL(u).hostname.endsWith("ibb.co");
+    } catch {
+      return false;
+    }
+  }, "Images must be uploaded through the image uploader");
 
+const menuItemSchema = z.object({
+  itemName: z.string().trim().min(3, "Item name must be at least 3 characters").max(80),
+  category: z.enum(CATEGORIES, { errorMap: () => ({ message: "Choose a valid category" }) }),
+  description: z.string().trim().min(10, "Description must be at least 10 characters").max(1000),
+  price: z.coerce.number({ invalid_type_error: "Price must be a number" }).positive("Price must be greater than 0").max(100000),
+  location: z.string().trim().min(2, "Location is required").max(80),
+  images: z.array(imgbbUrl).min(1, "At least one image is required").max(5),
+});
+
+// GET /api/menu?q=&category=&location=&sort=price_asc&minPrice=&maxPrice=&page=&limit=
 menuRouter.get(
   "/",
   validate(menuListQuery, "query"),
@@ -348,7 +417,7 @@ menuRouter.get(
   })
 );
 
-
+// GET /api/menu/featured  (Premium vendors first, then newest)
 menuRouter.get(
   "/featured",
   asyncHandler(async (req, res) => {
@@ -368,7 +437,7 @@ menuRouter.get(
   })
 );
 
-
+// GET /api/menu/categories  -> every category with its approved item count
 menuRouter.get(
   "/categories",
   asyncHandler(async (req, res) => {
@@ -381,6 +450,7 @@ menuRouter.get(
   })
 );
 
+// GET /api/menu/locations  -> for the location filter dropdown
 menuRouter.get(
   "/locations",
   asyncHandler(async (req, res) => {
@@ -390,14 +460,368 @@ menuRouter.get(
   })
 );
 
+// GET /api/menu/vendor/mine  -> the vendor's own items (any status)
+menuRouter.get(
+  "/vendor/mine",
+  verifyToken,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    await enforceFreeLimit(req.user);
+
+    const page = Math.max(Number(req.query.page) || 1, 1);
+    const limit = Math.min(Math.max(Number(req.query.limit) || 12, 1), 50);
+    const filter = { vendorId: req.user._id };
+    if (req.query.status) filter.status = String(req.query.status);
+    if (req.query.q) filter.itemName = new RegExp(escapeRegex(String(req.query.q)), "i");
+
+    const [rows, total] = await Promise.all([
+      menuItems.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+      menuItems.countDocuments(filter),
+    ]);
+    const items = rows.map(({ _id, ...rest }) => ({ id: _id, ...rest }));
+    res.json({ success: true, items, ...pageMeta(total, page, limit) });
+  })
+);
+
+// POST /api/menu  -> always saved as "pending" until an admin approves
+menuRouter.post(
+  "/",
+  verifyToken,
+  requireRole("vendor"),
+  validate(menuItemSchema),
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    await assertSlotAvailable(req.user);
+
+    const doc = { ...req.body, vendorId: req.user._id, status: "pending", createdAt: new Date() };
+    const { insertedId } = await menuItems.insertOne(doc);
+    res.status(201).json({ success: true, message: "Menu item submitted for admin review", id: insertedId });
+  })
+);
+
+// GET /api/menu/:id  -> any logged in user; non-approved items only for the owner or an admin
+// (keep this BELOW /featured, /categories, /locations, /vendor/mine)
+menuRouter.get(
+  "/:id",
+  verifyToken,
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const _id = toObjectId(req.params.id, "Menu item not found");
+    const [item] = await menuItems.aggregate([{ $match: { _id } }, ...vendorStages(false), shapeStage]).toArray();
+    if (!item) throw new ApiError(404, "Menu item not found");
+
+    const isOwner = String(item.vendorId) === String(req.user._id);
+    const isAdmin = req.user.role === "admin";
+    const publiclyVisible = item.status === "approved" && !item.vendorBlocked;
+    if (!publiclyVisible && !isOwner && !isAdmin) throw new ApiError(404, "Menu item not found");
+
+    const { vendorBlocked, ...rest } = item;
+    res.json({ success: true, item: { ...rest, canOrder: req.user.role === "customer" && publiclyVisible } });
+  })
+);
+
+// PUT /api/menu/:id  -> owner only; goes back to "pending" for re-review
+menuRouter.put(
+  "/:id",
+  verifyToken,
+  requireRole("vendor"),
+  validate(menuItemSchema),
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const _id = toObjectId(req.params.id, "Menu item not found");
+    const existing = await menuItems.findOne({ _id, vendorId: req.user._id });
+    if (!existing) throw new ApiError(404, "Menu item not found");
+
+    // Re-submitting a rejected / inactive item takes a plan slot again
+    if (!ACTIVE_ITEM_STATUSES.includes(existing.status)) await assertSlotAvailable(req.user);
+
+    await menuItems.updateOne(
+      { _id, vendorId: req.user._id },
+      { $set: { ...req.body, status: "pending", updatedAt: new Date() }, $unset: { deactivatedByPlan: "" } }
+    );
+    res.json({ success: true, message: "Item updated and sent for review" });
+  })
+);
+
+// PATCH /api/menu/:id/availability  { available: true | false }
+menuRouter.patch(
+  "/:id/availability",
+  verifyToken,
+  requireRole("vendor"),
+  validate(z.object({ available: z.boolean() })),
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const _id = toObjectId(req.params.id, "Menu item not found");
+    const item = await menuItems.findOne({ _id, vendorId: req.user._id });
+    if (!item) throw new ApiError(404, "Menu item not found");
+    if (item.status === "rejected") {
+      throw new ApiError(400, "Rejected items cannot be made available. Edit and resubmit it.");
+    }
+
+    let status;
+    if (req.body.available) {
+      if (item.status !== "inactive") return res.json({ success: true, message: "Item is already available", status: item.status });
+      await assertSlotAvailable(req.user);
+      status = item.approvedAt ? "approved" : "pending";
+    } else {
+      if (item.status === "inactive") return res.json({ success: true, message: "Item is already unavailable", status: "inactive" });
+      status = "inactive";
+    }
+
+    await menuItems.updateOne({ _id }, { $set: { status, updatedAt: new Date() }, $unset: { deactivatedByPlan: "" } });
+    res.json({
+      success: true,
+      message: status === "inactive" ? "Item hidden from customers" : "Item is available again",
+      status,
+    });
+  })
+);
+
+// DELETE /api/menu/:id  -> owner only
+menuRouter.delete(
+  "/:id",
+  verifyToken,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const _id = toObjectId(req.params.id, "Menu item not found");
+    const { deletedCount } = await menuItems.deleteOne({ _id, vendorId: req.user._id });
+    if (!deletedCount) throw new ApiError(404, "Menu item not found");
+    res.json({ success: true, message: "Menu item deleted" });
+  })
+);
+
 app.use("/api/menu", menuRouter);
 
+/* ---------- orders ---------- */
+const ordersRouter = express.Router();
 
+const lookupUser = (localField, as) => [
+  {
+    $lookup: {
+      from: USERS,
+      localField,
+      foreignField: "_id",
+      pipeline: [{ $project: { name: 1, email: 1, image: 1, businessName: 1 } }],
+      as,
+    },
+  },
+  { $unwind: { path: `$${as}`, preserveNullAndEmptyArrays: true } },
+];
+
+const lookupItem = [
+  {
+    $lookup: {
+      from: "menuItems",
+      localField: "itemId",
+      foreignField: "_id",
+      pipeline: [{ $project: { itemName: 1, images: 1, price: 1, category: 1, location: 1 } }],
+      as: "item",
+    },
+  },
+  { $unwind: { path: "$item", preserveNullAndEmptyArrays: true } },
+];
+
+const withId = { $addFields: { id: "$_id" } };
+
+const createOrderSchema = z.object({
+  itemId: z.string(),
+  deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Delivery date must be YYYY-MM-DD"),
+  deliveryAddress: z.string().trim().min(8, "Please enter a complete delivery address").max(250),
+  message: z.string().trim().max(500).optional().default(""),
+});
+
+const orderListQuery = z.object({
+  status: z.enum(ORDER_STATUSES).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(10),
+});
+
+async function listOrders(req, res, ownerField, extraLookups) {
+  const { orders } = collections();
+  const { status, page, limit } = req.query;
+  const match = { [ownerField]: req.user._id };
+  if (status) match.status = status;
+
+  const [result] = await orders
+    .aggregate([
+      { $match: match },
+      {
+        $facet: {
+          items: [
+            { $sort: { createdAt: -1 } },
+            { $skip: (page - 1) * limit },
+            { $limit: limit },
+            ...lookupItem,
+            ...extraLookups,
+            withId,
+          ],
+          total: [{ $count: "count" }],
+        },
+      },
+    ])
+    .toArray();
+  res.json({ success: true, items: result.items, ...pageMeta(result.total[0]?.count || 0, page, limit) });
+}
+
+// POST /api/orders  -> customers only. Customer, vendor and item are detected on the server.
+ordersRouter.post(
+  "/",
+  verifyToken,
+  requireRole("customer"),
+  validate(createOrderSchema),
+  asyncHandler(async (req, res) => {
+    const { menuItems, orders, users } = collections();
+    const { itemId, deliveryDate, deliveryAddress, message } = req.body;
+
+    const date = new Date(`${deliveryDate}T00:00:00.000Z`);
+    if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== deliveryDate) {
+      throw new ApiError(400, "Invalid delivery date");
+    }
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    if (date < today) throw new ApiError(400, "Delivery date cannot be in the past");
+
+    const item = await menuItems.findOne({ _id: toObjectId(itemId, "Menu item not found") });
+    if (!item || item.status !== "approved") throw new ApiError(404, "This item is not available for ordering");
+    if (String(item.vendorId) === String(req.user._id)) throw new ApiError(403, "You cannot order your own item");
+
+    const vendor = await users.findOne({ _id: item.vendorId });
+    if (!vendor || vendor.isBlocked) throw new ApiError(404, "This item is not available for ordering");
+
+    const duplicate = await orders.findOne({
+      itemId: item._id,
+      customerId: req.user._id,
+      deliveryDate: date,
+      status: { $in: ["pending", "accepted"] },
+    });
+    if (duplicate) throw new ApiError(409, "You already have an active order for this item on that date");
+
+    const now = new Date();
+    const { insertedId } = await orders.insertOne({
+      itemId: item._id,
+      vendorId: item.vendorId,
+      customerId: req.user._id,
+      itemName: item.itemName,
+      price: item.price,
+      deliveryDate: date,
+      deliveryAddress,
+      message,
+      status: "pending",
+      statusHistory: [{ status: "pending", at: now }],
+      createdAt: now,
+    });
+    res.status(201).json({ success: true, message: "Order placed! The restaurant will respond soon.", id: insertedId });
+  })
+);
+
+// GET /api/orders/mine  -> customer's own orders
+ordersRouter.get(
+  "/mine",
+  verifyToken,
+  requireRole("customer"),
+  validate(orderListQuery, "query"),
+  asyncHandler((req, res) => listOrders(req, res, "customerId", lookupUser("vendorId", "vendor")))
+);
+
+// GET /api/orders/vendor  -> orders received by this vendor
+ordersRouter.get(
+  "/vendor",
+  verifyToken,
+  requireRole("vendor"),
+  validate(orderListQuery, "query"),
+  asyncHandler((req, res) => listOrders(req, res, "vendorId", lookupUser("customerId", "customer")))
+);
+
+// GET /api/orders/:id  -> owning customer, owning vendor or admin
+ordersRouter.get(
+  "/:id",
+  verifyToken,
+  asyncHandler(async (req, res) => {
+    const { orders } = collections();
+    const _id = toObjectId(req.params.id, "Order not found");
+    const [order] = await orders
+      .aggregate([
+        { $match: { _id } },
+        ...lookupItem,
+        ...lookupUser("vendorId", "vendor"),
+        ...lookupUser("customerId", "customer"),
+        withId,
+      ])
+      .toArray();
+    if (!order) throw new ApiError(404, "Order not found");
+
+    const uid = String(req.user._id);
+    const allowed = req.user.role === "admin" || String(order.customerId) === uid || String(order.vendorId) === uid;
+    if (!allowed) throw new ApiError(404, "Order not found");
+    res.json({ success: true, order });
+  })
+);
+
+// PATCH /api/orders/:id/status  { status: "accepted" | "rejected" }
+// Owning vendor only, pending orders only, and only once (single atomic update)
+ordersRouter.patch(
+  "/:id/status",
+  verifyToken,
+  requireRole("vendor"),
+  validate(z.object({ status: z.enum(["accepted", "rejected"]) })),
+  asyncHandler(async (req, res) => {
+    const { orders } = collections();
+    const _id = toObjectId(req.params.id, "Order not found");
+    const { status } = req.body;
+    const now = new Date();
+
+    const updated = await orders.findOneAndUpdate(
+      { _id, vendorId: req.user._id, status: "pending" },
+      { $set: { status, updatedAt: now }, $push: { statusHistory: { status, at: now } } },
+      { returnDocument: "after" }
+    );
+    if (!updated) {
+      const existing = await orders.findOne({ _id });
+      if (!existing || String(existing.vendorId) !== String(req.user._id)) throw new ApiError(404, "Order not found");
+      throw new ApiError(409, `This order is already ${existing.status}`);
+    }
+    res.json({ success: true, message: `Order ${status}`, status });
+  })
+);
+
+// PATCH /api/orders/:id/cancel  -> owning customer, pending orders only
+ordersRouter.patch(
+  "/:id/cancel",
+  verifyToken,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const { orders } = collections();
+    const _id = toObjectId(req.params.id, "Order not found");
+    const now = new Date();
+
+    const updated = await orders.findOneAndUpdate(
+      { _id, customerId: req.user._id, status: "pending" },
+      { $set: { status: "cancelled", updatedAt: now }, $push: { statusHistory: { status: "cancelled", at: now } } },
+      { returnDocument: "after" }
+    );
+    if (!updated) {
+      const existing = await orders.findOne({ _id });
+      if (!existing || String(existing.customerId) !== String(req.user._id)) throw new ApiError(404, "Order not found");
+      throw new ApiError(409, `Only pending orders can be cancelled. This order is ${existing.status}.`);
+    }
+    res.json({ success: true, message: "Order cancelled", status: "cancelled" });
+  })
+);
+
+app.use("/api/orders", ordersRouter);
+
+/* =====================================================
+   >>> NEW ROUTES GO ABOVE THIS LINE <<<
+   (the 404 handler and error handler must stay last)
+===================================================== */
 app.use(notFound);
 app.use(errorHandler);
 
-
-
+/* =====================================================
+   START (Vercel imports the app, so listen only locally)
+===================================================== */
 const port = process.env.PORT || 5000;
 if (!process.env.VERCEL) {
   connectDB()
