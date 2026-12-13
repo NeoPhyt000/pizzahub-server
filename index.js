@@ -1,8 +1,9 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 import { z, ZodError } from "zod";
+import jwt from "jsonwebtoken";
 
 
 
@@ -116,6 +117,81 @@ function errorHandler(err, req, res, next) {
 
 
 
+
+function toObjectId(id, message = "Not found") {
+  if (typeof id !== "string" || !/^[a-f0-9]{24}$/i.test(id)) throw new ApiError(404, message);
+  return new ObjectId(id);
+}
+
+async function findUserById(id) {
+  const { users } = collections();
+  const conditions = [{ id: String(id) }];
+  if (/^[a-f0-9]{24}$/i.test(String(id))) conditions.push({ _id: new ObjectId(String(id)) });
+  return users.findOne({ $or: conditions });
+}
+
+function isPremium(user) {
+  return (
+    user?.subscriptionPlan === "premium" &&
+    !!user?.subscriptionExpiresAt &&
+    new Date(user.subscriptionExpiresAt) > new Date()
+  );
+}
+
+
+
+function sanitizeUser(user) {
+  if (!user) return null;
+  return {
+    id: String(user._id),
+    name: user.name,
+    email: user.email,
+    image: user.image || null,
+    role: user.role || "customer",
+    isBlocked: !!user.isBlocked,
+    businessName: user.businessName || null,
+    subscriptionPlan: isPremium(user) ? "premium" : "free",
+    subscriptionExpiresAt: user.subscriptionExpiresAt || null,
+    isPremium: isPremium(user),
+    createdAt: user.createdAt,
+  };
+}
+
+
+const verifyToken = asyncHandler(async (req, res, next) => {
+  const [scheme, token] = (req.headers.authorization || "").split(" ");
+  if (scheme !== "Bearer" || !token) throw new ApiError(401, "Authentication required", "NO_TOKEN");
+
+  let payload;
+  try {
+    payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"], issuer: "pizzahub" });
+  } catch (err) {
+    if (err.name === "TokenExpiredError") throw new ApiError(401, "Token expired", "TOKEN_EXPIRED");
+    throw new ApiError(401, "Invalid token", "TOKEN_INVALID");
+  }
+
+  const user = await findUserById(payload.sub);
+  if (!user) throw new ApiError(401, "User no longer exists", "USER_NOT_FOUND");
+  if (user.isBlocked) throw new ApiError(403, "Your account has been blocked", "ACCOUNT_BLOCKED");
+
+  user.role = user.role || "customer";
+  req.user = user;
+  next();
+});
+
+
+const requireRole =
+  (...roles) =>
+  (req, res, next) => {
+    if (!req.user) return next(new ApiError(401, "Authentication required"));
+    if (!roles.includes(req.user.role)) {
+      return next(new ApiError(403, "You do not have permission to perform this action", "FORBIDDEN"));
+    }
+    next();
+  };
+
+
+
 const app = express();
 app.set("trust proxy", 1);
 
@@ -143,6 +219,12 @@ app.get("/", (req, res) => res.json({ name: "PizzaHub API", status: "ok" }));
 app.use("/api", ensureDb);
 
 
+
+const usersRouter = express.Router();
+
+usersRouter.get("/me", verifyToken, (req, res) => res.json({ success: true, user: sanitizeUser(req.user) }));
+
+app.use("/api/users", usersRouter);
 
 app.use(notFound);
 app.use(errorHandler);
