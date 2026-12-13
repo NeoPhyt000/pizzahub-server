@@ -901,6 +901,173 @@ uploadRouter.post(
 
 app.use("/api/upload", uploadRouter);
 
+
+/* ---------- admin ---------- */
+const adminRouter = express.Router();
+// Everything below is admin-only, enforced on the server
+adminRouter.use(verifyToken, requireRole("admin"));
+
+const adminPage = {
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(10),
+};
+
+// GET /api/admin/users?q=&role=&page=&limit=
+adminRouter.get(
+  "/users",
+  validate(z.object({ q: z.string().trim().max(80).optional(), role: z.enum(ROLES).optional(), ...adminPage }), "query"),
+  asyncHandler(async (req, res) => {
+    const { users } = collections();
+    const { q, role, page, limit } = req.query;
+    const filter = {};
+    if (role) filter.role = role === "customer" ? { $in: ["customer", null] } : role;
+    if (q) {
+      const rx = new RegExp(escapeRegex(q), "i");
+      filter.$or = [{ name: rx }, { email: rx }];
+    }
+    const [rows, total] = await Promise.all([
+      users.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+      users.countDocuments(filter),
+    ]);
+    res.json({ success: true, items: rows.map(sanitizeUser), ...pageMeta(total, page, limit) });
+  })
+);
+
+// GET /api/admin/users/:id  -> user details with activity counts
+adminRouter.get(
+  "/users/:id",
+  asyncHandler(async (req, res) => {
+    const { users, menuItems, orders } = collections();
+    const _id = toObjectId(req.params.id, "User not found");
+    const user = await users.findOne({ _id });
+    if (!user) throw new ApiError(404, "User not found");
+    const [itemCount, orderCount] = await Promise.all([
+      menuItems.countDocuments({ vendorId: _id }),
+      orders.countDocuments({ $or: [{ customerId: _id }, { vendorId: _id }] }),
+    ]);
+    res.json({ success: true, user: sanitizeUser(user), activity: { menuItems: itemCount, orders: orderCount } });
+  })
+);
+
+// PATCH /api/admin/users/:id/block  { isBlocked: true | false }
+adminRouter.patch(
+  "/users/:id/block",
+  validate(z.object({ isBlocked: z.boolean() })),
+  asyncHandler(async (req, res) => {
+    const { users } = collections();
+    const _id = toObjectId(req.params.id, "User not found");
+    if (String(_id) === String(req.user._id)) throw new ApiError(400, "You cannot block yourself");
+    const target = await users.findOne({ _id });
+    if (!target) throw new ApiError(404, "User not found");
+    if (target.role === "admin") throw new ApiError(403, "Admin accounts cannot be blocked");
+
+    await users.updateOne({ _id }, { $set: { isBlocked: req.body.isBlocked, updatedAt: new Date() } });
+    res.json({
+      success: true,
+      message: req.body.isBlocked ? "User blocked" : "User unblocked",
+      isBlocked: req.body.isBlocked,
+    });
+  })
+);
+
+// GET /api/admin/menu?q=&status=&category=&page=&limit=
+adminRouter.get(
+  "/menu",
+  validate(
+    z.object({
+      q: z.string().trim().max(80).optional(),
+      status: z.enum(ITEM_STATUSES).optional(),
+      category: z.enum(CATEGORIES).optional(),
+      ...adminPage,
+    }),
+    "query"
+  ),
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const { q, status, category, page, limit } = req.query;
+    const match = {};
+    if (status) match.status = status;
+    if (category) match.category = category;
+
+    const after = [];
+    if (q) {
+      const rx = new RegExp(escapeRegex(q), "i");
+      after.push({
+        $match: { $or: [{ itemName: rx }, { location: rx }, { "vendor.name": rx }, { "vendor.businessName": rx }] },
+      });
+    }
+
+    const [result] = await menuItems
+      .aggregate([
+        { $match: match },
+        { $lookup: { from: USERS, localField: "vendorId", foreignField: "_id", as: "vendor" } },
+        { $unwind: { path: "$vendor", preserveNullAndEmptyArrays: true } },
+        ...after,
+        {
+          $facet: {
+            items: [
+              { $sort: { createdAt: -1 } },
+              { $skip: (page - 1) * limit },
+              { $limit: limit },
+              {
+                $project: {
+                  id: "$_id",
+                  itemName: 1,
+                  category: 1,
+                  description: 1,
+                  price: 1,
+                  location: 1,
+                  images: 1,
+                  status: 1,
+                  createdAt: 1,
+                  vendor: {
+                    id: "$vendor._id",
+                    name: "$vendor.name",
+                    email: "$vendor.email",
+                    businessName: "$vendor.businessName",
+                  },
+                },
+              },
+            ],
+            total: [{ $count: "count" }],
+          },
+        },
+      ])
+      .toArray();
+    res.json({ success: true, items: result.items, ...pageMeta(result.total[0]?.count || 0, page, limit) });
+  })
+);
+
+// PATCH /api/admin/menu/:id/status  { status: "approved" | "rejected" | "inactive" | "pending" }
+adminRouter.patch(
+  "/menu/:id/status",
+  validate(z.object({ status: z.enum(ITEM_STATUSES) })),
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const _id = toObjectId(req.params.id, "Menu item not found");
+    const { status } = req.body;
+    const set = { status, updatedAt: new Date(), reviewedBy: req.user._id };
+    if (status === "approved") set.approvedAt = new Date();
+
+    const { matchedCount } = await menuItems.updateOne({ _id }, { $set: set, $unset: { deactivatedByPlan: "" } });
+    if (!matchedCount) throw new ApiError(404, "Menu item not found");
+    res.json({ success: true, message: `Item marked as ${status}`, status });
+  })
+);
+
+// DELETE /api/admin/menu/:id  -> remove inappropriate items
+adminRouter.delete(
+  "/menu/:id",
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const { deletedCount } = await menuItems.deleteOne({ _id: toObjectId(req.params.id, "Menu item not found") });
+    if (!deletedCount) throw new ApiError(404, "Menu item not found");
+    res.json({ success: true, message: "Menu item deleted" });
+  })
+);
+
+app.use("/api/admin", adminRouter);
+
 /* =====================================================
    >>> NEW ROUTES GO ABOVE THIS LINE <<<
    (the 404 handler and error handler must stay last)
