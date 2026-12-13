@@ -4,6 +4,8 @@ import cors from "cors";
 import jwt from "jsonwebtoken";
 import { MongoClient, ObjectId } from "mongodb";
 import { z, ZodError } from "zod";
+import multer from "multer";
+import rateLimit from "express-rate-limit";
 
 /* =====================================================
    CONSTANTS
@@ -109,6 +111,10 @@ function errorHandler(err, req, res, next) {
   }
   if (err instanceof ApiError) {
     return res.status(err.status).json({ success: false, message: err.message, code: err.code });
+  }
+  if (err instanceof multer.MulterError) {
+  const message = err.code === "LIMIT_FILE_SIZE" ? "Image must be 5MB or smaller" : err.message;
+  return res.status(400).json({ success: false, message });
   }
   if (err?.code === 11000) {
     return res.status(409).json({ success: false, message: "Duplicate record" });
@@ -280,6 +286,32 @@ const usersRouter = express.Router();
 
 usersRouter.get("/me", verifyToken, (req, res) => res.json({ success: true, user: sanitizeUser(req.user) }));
 
+// .strict() => sending role / subscriptionPlan / isBlocked etc. is rejected with 400
+const profileSchema = z
+  .object({
+    name: z.string().trim().min(2, "Name must be at least 2 characters").max(60).optional(),
+    image: z.union([z.string().url(), z.literal("")]).optional(),
+    businessName: z.string().trim().min(2, "Business name must be at least 2 characters").max(80).optional(),
+  })
+  .strict();
+
+// PATCH /api/users/me
+usersRouter.patch(
+  "/me",
+  verifyToken,
+  validate(profileSchema),
+  asyncHandler(async (req, res) => {
+    const { users } = collections();
+    const set = { updatedAt: new Date() };
+    if (req.body.name !== undefined) set.name = req.body.name;
+    if (req.body.image !== undefined) set.image = req.body.image || null;
+    if (req.body.businessName !== undefined && req.user.role === "vendor") set.businessName = req.body.businessName;
+
+    await users.updateOne({ _id: req.user._id }, { $set: set });
+    const fresh = await users.findOne({ _id: req.user._id });
+    res.json({ success: true, message: "Profile updated", user: sanitizeUser(fresh) });
+  })
+);
 app.use("/api/users", usersRouter);
 
 /* ---------- menu ---------- */
@@ -811,6 +843,63 @@ ordersRouter.patch(
 );
 
 app.use("/api/orders", ordersRouter);
+
+
+/* ---------- upload (ImgBB) ---------- */
+const uploadRouter = express.Router();
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) =>
+    /^image\/(png|jpe?g|webp|gif)$/.test(file.mimetype)
+      ? cb(null, true)
+      : cb(new ApiError(400, "Only PNG, JPG, WEBP or GIF images are allowed")),
+});
+
+// The ImgBB key stays on the server and is never sent to the browser
+async function uploadToImgbb(file) {
+  if (!process.env.IMGBB_API_KEY) throw new ApiError(500, "Image upload is not configured");
+  const form = new FormData();
+  form.append("image", file.buffer.toString("base64"));
+  let json;
+  try {
+    const response = await fetch(`https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`, {
+      method: "POST",
+      body: form,
+    });
+    json = await response.json();
+  } catch {
+    throw new ApiError(502, "Image upload failed. Please try again.");
+  }
+  if (!json?.success) throw new ApiError(502, "Image upload failed. Please try again.");
+  return json.data.display_url || json.data.url;
+}
+
+const uploadHandler = asyncHandler(async (req, res) => {
+  if (!req.file) throw new ApiError(400, "No image file received");
+  const url = await uploadToImgbb(req.file);
+  res.status(201).json({ success: true, url });
+});
+
+// Logged in users (menu item images, profile photo)
+uploadRouter.post("/", verifyToken, upload.single("image"), uploadHandler);
+
+// Public but rate limited: needed for the optional profile photo on the sign up form
+uploadRouter.post(
+  "/avatar",
+  rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, message: "Too many uploads, try again later" },
+  }),
+  upload.single("image"),
+  uploadHandler
+);
+
+app.use("/api/upload", uploadRouter);
 
 /* =====================================================
    >>> NEW ROUTES GO ABOVE THIS LINE <<<
