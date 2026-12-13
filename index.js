@@ -158,6 +158,13 @@ function sanitizeUser(user) {
 }
 
 
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function pageMeta(total, page, limit) {
+  return { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) };
+}
+
+
 const verifyToken = asyncHandler(async (req, res, next) => {
   const [scheme, token] = (req.headers.authorization || "").split(" ");
   if (scheme !== "Bearer" || !token) throw new ApiError(401, "Authentication required", "NO_TOKEN");
@@ -225,6 +232,166 @@ const usersRouter = express.Router();
 usersRouter.get("/me", verifyToken, (req, res) => res.json({ success: true, user: sanitizeUser(req.user) }));
 
 app.use("/api/users", usersRouter);
+
+
+
+const menuRouter = express.Router();
+
+const vendorStages = (requireVendor) => [
+  { $lookup: { from: USERS, localField: "vendorId", foreignField: "_id", as: "vendor" } },
+  { $unwind: { path: "$vendor", preserveNullAndEmptyArrays: !requireVendor } },
+  {
+    $addFields: {
+      vendorIsPremium: {
+        $and: [{ $eq: ["$vendor.subscriptionPlan", "premium"] }, { $gt: ["$vendor.subscriptionExpiresAt", "$$NOW"] }],
+      },
+    },
+  },
+];
+
+const shapeStage = {
+  $project: {
+    id: "$_id",
+    vendorId: 1,
+    itemName: 1,
+    category: 1,
+    description: 1,
+    price: 1,
+    location: 1,
+    images: 1,
+    status: 1,
+    createdAt: 1,
+    featured: "$vendorIsPremium",
+    vendorBlocked: "$vendor.isBlocked",
+    vendor: {
+      id: "$vendor._id",
+      name: "$vendor.name",
+      businessName: "$vendor.businessName",
+      image: "$vendor.image",
+      isPremium: "$vendorIsPremium",
+    },
+  },
+};
+
+
+const notBlocked = { $match: { "vendor.isBlocked": { $ne: true } } };
+
+const SORTS = {
+  newest: { createdAt: -1, _id: -1 },
+  price_asc: { price: 1, _id: 1 },
+  price_desc: { price: -1, _id: 1 },
+  name: { itemName: 1, _id: 1 },
+};
+
+const menuListQuery = z.object({
+  q: z.string().trim().max(80).optional(),
+  category: z.enum(CATEGORIES).optional(),
+  location: z.string().trim().max(80).optional(),
+  sort: z.enum(["newest", "price_asc", "price_desc", "name"]).default("newest"),
+  minPrice: z.coerce.number().min(0).optional(),
+  maxPrice: z.coerce.number().min(0).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(48).default(12),
+});
+
+
+menuRouter.get(
+  "/",
+  validate(menuListQuery, "query"),
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const { q, category, location, sort, minPrice, maxPrice, page, limit } = req.query;
+
+    const match = { status: "approved" };
+    if (category) match.category = category;
+    if (location) match.location = new RegExp(escapeRegex(location), "i");
+    if (minPrice != null || maxPrice != null) {
+      match.price = {};
+      if (minPrice != null) match.price.$gte = minPrice;
+      if (maxPrice != null) match.price.$lte = maxPrice;
+    }
+
+    const afterLookup = [notBlocked];
+    if (q) {
+      const rx = new RegExp(escapeRegex(q), "i");
+      afterLookup.push({
+        $match: {
+          $or: [
+            { itemName: rx },
+            { description: rx },
+            { category: rx },
+            { location: rx },
+            { "vendor.name": rx },
+            { "vendor.businessName": rx },
+          ],
+        },
+      });
+    }
+
+    const [result] = await menuItems
+      .aggregate([
+        { $match: match },
+        ...vendorStages(true),
+        ...afterLookup,
+        {
+          $facet: {
+            items: [{ $sort: SORTS[sort] }, { $skip: (page - 1) * limit }, { $limit: limit }, shapeStage],
+            total: [{ $count: "count" }],
+          },
+        },
+      ])
+      .toArray();
+
+    const total = result.total[0]?.count || 0;
+    const items = result.items.map(({ vendorBlocked, ...rest }) => rest);
+    res.json({ success: true, items, ...pageMeta(total, page, limit) });
+  })
+);
+
+
+menuRouter.get(
+  "/featured",
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const limit = Math.min(Number(req.query.limit) || 6, 12);
+    const items = await menuItems
+      .aggregate([
+        { $match: { status: "approved" } },
+        ...vendorStages(true),
+        notBlocked,
+        { $sort: { vendorIsPremium: -1, createdAt: -1 } },
+        { $limit: limit },
+        shapeStage,
+      ])
+      .toArray();
+    res.json({ success: true, items: items.map(({ vendorBlocked, ...rest }) => rest) });
+  })
+);
+
+
+menuRouter.get(
+  "/categories",
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const rows = await menuItems
+      .aggregate([{ $match: { status: "approved" } }, { $group: { _id: "$category", count: { $sum: 1 } } }])
+      .toArray();
+    const map = new Map(rows.map((r) => [r._id, r.count]));
+    res.json({ success: true, categories: CATEGORIES.map((name) => ({ name, count: map.get(name) || 0 })) });
+  })
+);
+
+menuRouter.get(
+  "/locations",
+  asyncHandler(async (req, res) => {
+    const { menuItems } = collections();
+    const locations = await menuItems.distinct("location", { status: "approved" });
+    res.json({ success: true, locations: locations.sort((a, b) => a.localeCompare(b)) });
+  })
+);
+
+app.use("/api/menu", menuRouter);
+
 
 app.use(notFound);
 app.use(errorHandler);
