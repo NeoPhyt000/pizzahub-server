@@ -6,6 +6,7 @@ import { MongoClient, ObjectId } from "mongodb";
 import { z, ZodError } from "zod";
 import multer from "multer";
 import rateLimit from "express-rate-limit";
+import Stripe from "stripe";
 
 /* =====================================================
    CONSTANTS
@@ -1226,6 +1227,114 @@ statsRouter.get(
 );
 
 app.use("/api/stats", statsRouter);
+
+
+
+/* ---------- payments (Stripe Checkout, vendor subscription only) ---------- */
+const paymentsRouter = express.Router();
+// Every payment route is vendor-only. The vendor is always the logged in user.
+paymentsRouter.use(verifyToken, requireRole("vendor"));
+
+let stripeClient;
+function getStripe() {
+  if (!process.env.STRIPE_SECRET_KEY) throw new ApiError(500, "Payments are not configured");
+  if (!stripeClient) stripeClient = new Stripe(process.env.STRIPE_SECRET_KEY);
+  return stripeClient;
+}
+const clientUrl = () => (process.env.CLIENT_URL || "http://localhost:3000").split(",")[0].trim().replace(/\/$/, "");
+const premiumPriceCents = () => Number(process.env.PREMIUM_PRICE_CENTS) || 999;
+
+// POST /api/payments/create-checkout-session
+// Nothing about the vendor is read from the request body, so nobody can start a session for another vendor.
+paymentsRouter.post(
+  "/create-checkout-session",
+  asyncHandler(async (req, res) => {
+    const user = req.user;
+    if (isPremium(user) && !user.subscriptionCancelAtPeriodEnd) {
+      throw new ApiError(409, "You already have an active Premium subscription");
+    }
+
+    let session;
+    try {
+      session = await getStripe().checkout.sessions.create({
+        mode: "subscription",
+        line_items: [
+          {
+            quantity: 1,
+            price_data: {
+              currency: "usd",
+              unit_amount: premiumPriceCents(),
+              recurring: { interval: "month" },
+              product_data: {
+                name: "PizzaHub Premium",
+                description: "Unlimited menu items, Premium badge and featured homepage placement",
+              },
+            },
+          },
+        ],
+        customer_email: user.email,
+        client_reference_id: String(user._id),
+        // The webhook reads the vendor from here. It is set by the server, never by the client.
+        metadata: { vendorId: String(user._id), plan: "premium" },
+        subscription_data: { metadata: { vendorId: String(user._id), plan: "premium" } },
+        success_url: `${clientUrl()}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${clientUrl()}/payment/cancel`,
+      });
+    } catch (err) {
+      console.error("Stripe checkout error:", err.message);
+      throw new ApiError(502, "Could not start checkout. Please try again.");
+    }
+
+    res.json({ success: true, url: session.url });
+  })
+);
+
+// GET /api/payments/session/:sessionId
+// Read-only check for the success page. It NEVER activates Premium: only the webhook does.
+paymentsRouter.get(
+  "/session/:sessionId",
+  asyncHandler(async (req, res) => {
+    const { transactions } = collections();
+    const tx = await transactions.findOne({ stripeSessionId: req.params.sessionId, vendorId: req.user._id });
+    if (!tx) return res.json({ success: true, status: "processing" });
+    res.json({
+      success: true,
+      status: tx.status,
+      transaction: { plan: tx.plan, amount: tx.amount, currency: tx.currency, createdAt: tx.createdAt },
+    });
+  })
+);
+
+// GET /api/payments/subscription
+paymentsRouter.get(
+  "/subscription",
+  asyncHandler(async (req, res) => {
+    const u = req.user;
+    res.json({
+      success: true,
+      subscription: {
+        plan: isPremium(u) ? "premium" : "free",
+        expiresAt: u.subscriptionExpiresAt || null,
+        cancelAtPeriodEnd: !!u.subscriptionCancelAtPeriodEnd,
+        activeItems: await activeItemCount(u._id),
+        freeLimit: FREE_ACTIVE_LIMIT,
+        priceCents: premiumPriceCents(),
+      },
+    });
+  })
+);
+
+// GET /api/payments/transactions  -> the vendor's own payment history
+paymentsRouter.get(
+  "/transactions",
+  asyncHandler(async (req, res) => {
+    const { transactions } = collections();
+    const rows = await transactions.find({ vendorId: req.user._id }).sort({ createdAt: -1 }).limit(50).toArray();
+    res.json({ success: true, items: rows.map(({ _id, ...rest }) => ({ id: _id, ...rest })) });
+  })
+);
+
+app.use("/api/payments", paymentsRouter);
 
 /* =====================================================
    >>> NEW ROUTES GO ABOVE THIS LINE <<<
