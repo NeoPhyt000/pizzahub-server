@@ -94,7 +94,12 @@ const validate =
     }
     const result = schema.safeParse(data);
     if (!result.success) return next(result.error);
-    req[source] = result.data;
+        if (source === "query") {
+      
+      Object.defineProperty(req, "query", { value: result.data, writable: true, configurable: true, enumerable: true });
+    } else {
+      req[source] = result.data;
+    }
     next();
   };
 
