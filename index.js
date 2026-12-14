@@ -276,6 +276,152 @@ app.use(
   })
 );
 
+/* =====================================================
+   STRIPE WEBHOOK (raw body, so it must come BEFORE express.json)
+===================================================== */
+const FALLBACK_PERIOD_MS = 31 * 24 * 60 * 60 * 1000;
+
+// Stripe moved current_period_end between API versions, so check both places
+const periodEnd = (sub) => {
+  const unix = sub?.current_period_end ?? sub?.items?.data?.[0]?.current_period_end;
+  return unix ? new Date(unix * 1000) : new Date(Date.now() + FALLBACK_PERIOD_MS);
+};
+
+const invoiceSubscriptionId = (invoice) => {
+  const s = invoice.subscription ?? invoice.parent?.subscription_details?.subscription;
+  return typeof s === "string" ? s : s?.id;
+};
+
+async function findVendor(vendorId) {
+  if (!/^[a-f0-9]{24}$/i.test(String(vendorId || ""))) return null;
+  return collections().users.findOne({ _id: new ObjectId(vendorId) });
+}
+
+// Stripe can send the same event twice, so skip anything already stored
+async function recordTransaction(doc) {
+  const { transactions } = collections();
+  const key = doc.stripeSessionId ? { stripeSessionId: doc.stripeSessionId } : { stripeInvoiceId: doc.stripeInvoiceId };
+  if (await transactions.findOne(key)) return;
+  await transactions.insertOne({ ...doc, createdAt: new Date() });
+}
+
+const webhookHandlers = {
+  // First payment succeeded -> activate Premium
+  async "checkout.session.completed"(session, stripe) {
+    if (session.mode !== "subscription" || session.payment_status !== "paid") return;
+    const vendor = await findVendor(session.metadata?.vendorId);
+    if (!vendor) return;
+
+    const subscriptionId = typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
+    const sub = await stripe.subscriptions.retrieve(subscriptionId);
+
+    await collections().users.updateOne(
+      { _id: vendor._id },
+      {
+        $set: {
+          subscriptionPlan: "premium",
+          subscriptionExpiresAt: periodEnd(sub),
+          subscriptionCancelAtPeriodEnd: false,
+          stripeSubscriptionId: subscriptionId,
+          stripeCustomerId: session.customer,
+          updatedAt: new Date(),
+        },
+      }
+    );
+    await recordTransaction({
+      vendorId: vendor._id,
+      plan: "premium",
+      amount: (session.amount_total || 0) / 100,
+      currency: session.currency,
+      stripeSessionId: session.id,
+      stripeSubscriptionId: subscriptionId,
+      status: "paid",
+    });
+  },
+
+  // Monthly renewal paid -> extend Premium
+  async "invoice.paid"(invoice, stripe) {
+    if (invoice.billing_reason !== "subscription_cycle") return;
+    const subscriptionId = invoiceSubscriptionId(invoice);
+    if (!subscriptionId) return;
+    const sub = await stripe.subscriptions.retrieve(subscriptionId);
+    const vendor = await findVendor(sub.metadata?.vendorId);
+    if (!vendor) return;
+
+    await collections().users.updateOne(
+      { _id: vendor._id },
+      { $set: { subscriptionPlan: "premium", subscriptionExpiresAt: periodEnd(sub), updatedAt: new Date() } }
+    );
+    await recordTransaction({
+      vendorId: vendor._id,
+      plan: "premium",
+      amount: (invoice.amount_paid || 0) / 100,
+      currency: invoice.currency,
+      stripeInvoiceId: invoice.id,
+      stripeSubscriptionId: subscriptionId,
+      status: "paid",
+    });
+  },
+
+  async "invoice.payment_failed"(invoice, stripe) {
+    const subscriptionId = invoiceSubscriptionId(invoice);
+    if (!subscriptionId) return;
+    const sub = await stripe.subscriptions.retrieve(subscriptionId);
+    const vendor = await findVendor(sub.metadata?.vendorId);
+    if (!vendor) return;
+    await recordTransaction({
+      vendorId: vendor._id,
+      plan: "premium",
+      amount: (invoice.amount_due || 0) / 100,
+      currency: invoice.currency,
+      stripeInvoiceId: invoice.id,
+      stripeSubscriptionId: subscriptionId,
+      status: "failed",
+    });
+  },
+
+  // Cancel-at-period-end switched on/off or the period changed
+  async "customer.subscription.updated"(sub) {
+    const vendor = await findVendor(sub.metadata?.vendorId);
+    if (!vendor || sub.status !== "active") return;
+    await collections().users.updateOne(
+      { _id: vendor._id },
+      { $set: { subscriptionCancelAtPeriodEnd: !!sub.cancel_at_period_end, subscriptionExpiresAt: periodEnd(sub) } }
+    );
+  },
+
+  // Subscription fully ended -> back to Free, extra items are hidden
+  async "customer.subscription.deleted"(sub) {
+    const vendor = await findVendor(sub.metadata?.vendorId);
+    if (!vendor) return;
+    const { users } = collections();
+    await users.updateOne(
+      { _id: vendor._id },
+      { $set: { subscriptionPlan: "free", subscriptionExpiresAt: new Date(), subscriptionCancelAtPeriodEnd: false, updatedAt: new Date() } }
+    );
+    await enforceFreeLimit(await users.findOne({ _id: vendor._id }));
+  },
+};
+
+app.post("/api/webhooks/stripe", express.raw({ type: "application/json" }), async (req, res) => {
+  let event;
+  try {
+    event = getStripe().webhooks.constructEvent(req.body, req.headers["stripe-signature"], process.env.STRIPE_WEBHOOK_SECRET);
+  } catch {
+    return res.status(400).json({ success: false, message: "Webhook signature verification failed" });
+  }
+
+  try {
+    await connectDB();
+    const handler = webhookHandlers[event.type];
+    if (handler) await handler(event.data.object, getStripe());
+    res.json({ received: true });
+  } catch (err) {
+    console.error(`Webhook ${event.type} failed:`, err);
+    res.status(500).json({ success: false, message: "Webhook handler failed" }); // Stripe retries
+  }
+});
+
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/", (req, res) => res.json({ name: "PizzaHub API", status: "ok" }));
