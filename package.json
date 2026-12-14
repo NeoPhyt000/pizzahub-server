@@ -4,7 +4,8 @@
   "description": "echo \"# pizzahub-server\" >> README.md\r git init\r git add README.md\r git commit -m \"first commit\"\r git branch -M main\r git remote add origin https://github.com/NeoPhyt000/pizzahub-server.git\r git push -u origin main",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+        "make:admin": "node make-admin.js"
   },
   "repository": {
     "type": "git",
