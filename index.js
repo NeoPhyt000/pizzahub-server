@@ -1073,6 +1073,160 @@ adminRouter.delete(
 
 app.use("/api/admin", adminRouter);
 
+
+/* ---------- stats (dashboard overview numbers and charts) ---------- */
+const statsRouter = express.Router();
+
+const daysAgo = (n) => {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - n);
+  d.setUTCHours(0, 0, 0, 0);
+  return d;
+};
+const byDay = { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } };
+const groupCount = (field) => [{ $group: { _id: field, count: { $sum: 1 } } }];
+const sumValues = (obj) => Object.values(obj).reduce((a, b) => a + b, 0);
+
+// [{ _id: "2026-12-10", count: 2 }] -> the last N days, with zeros filled in
+function fillDays(rows, days = 7) {
+  const map = new Map(rows.map((r) => [r._id, r.count]));
+  const out = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date();
+    d.setUTCDate(d.getUTCDate() - i);
+    const key = d.toISOString().slice(0, 10);
+    out.push({ date: key, count: map.get(key) || 0 });
+  }
+  return out;
+}
+
+// [{ _id: "pending", count: 3 }] -> { pending: 3, accepted: 0, ... }
+function statusCounts(rows, statuses) {
+  const base = Object.fromEntries(statuses.map((s) => [s, 0]));
+  rows.forEach((r) => {
+    if (r._id in base) base[r._id] = r.count;
+  });
+  return base;
+}
+
+// GET /api/stats/vendor
+statsRouter.get(
+  "/vendor",
+  verifyToken,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const { menuItems, orders } = collections();
+    await enforceFreeLimit(req.user);
+    const vendorId = req.user._id;
+
+    const [items, orderRows, perDay, [value]] = await Promise.all([
+      menuItems.aggregate([{ $match: { vendorId } }, ...groupCount("$status")]).toArray(),
+      orders.aggregate([{ $match: { vendorId } }, ...groupCount("$status")]).toArray(),
+      orders
+        .aggregate([{ $match: { vendorId, createdAt: { $gte: daysAgo(6) } } }, { $group: { _id: byDay, count: { $sum: 1 } } }])
+        .toArray(),
+      orders
+        .aggregate([{ $match: { vendorId, status: "accepted" } }, { $group: { _id: null, total: { $sum: "$price" } } }])
+        .toArray(),
+    ]);
+
+    const itemCounts = statusCounts(items, ITEM_STATUSES);
+    const orderCounts = statusCounts(orderRows, ORDER_STATUSES);
+    res.json({
+      success: true,
+      stats: {
+        totalItems: sumValues(itemCounts),
+        activeItems: itemCounts.approved,
+        itemsByStatus: itemCounts,
+        pendingOrders: orderCounts.pending,
+        acceptedOrders: orderCounts.accepted,
+        ordersByStatus: orderCounts,
+        acceptedValue: value?.total || 0,
+        ordersLast7Days: fillDays(perDay, 7),
+        plan: isPremium(req.user) ? "premium" : "free",
+        subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+        freeLimit: FREE_ACTIVE_LIMIT,
+      },
+    });
+  })
+);
+
+// GET /api/stats/customer
+statsRouter.get(
+  "/customer",
+  verifyToken,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const { orders } = collections();
+    const customerId = req.user._id;
+
+    const [rows, perDay] = await Promise.all([
+      orders.aggregate([{ $match: { customerId } }, ...groupCount("$status")]).toArray(),
+      orders
+        .aggregate([{ $match: { customerId, createdAt: { $gte: daysAgo(6) } } }, { $group: { _id: byDay, count: { $sum: 1 } } }])
+        .toArray(),
+    ]);
+
+    const counts = statusCounts(rows, ORDER_STATUSES);
+    res.json({
+      success: true,
+      stats: {
+        totalOrders: sumValues(counts),
+        pending: counts.pending,
+        accepted: counts.accepted,
+        rejected: counts.rejected,
+        cancelled: counts.cancelled,
+        ordersByStatus: counts,
+        ordersLast7Days: fillDays(perDay, 7),
+      },
+    });
+  })
+);
+
+// GET /api/stats/admin
+statsRouter.get(
+  "/admin",
+  verifyToken,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const { users, menuItems, transactions } = collections();
+
+    const [roles, items, [revenue], monthly, totalTransactions] = await Promise.all([
+      users.aggregate(groupCount({ $ifNull: ["$role", "customer"] })).toArray(),
+      menuItems.aggregate(groupCount("$status")).toArray(),
+      transactions.aggregate([{ $match: { status: "paid" } }, { $group: { _id: null, total: { $sum: "$amount" } } }]).toArray(),
+      transactions
+        .aggregate([
+          { $match: { status: "paid", createdAt: { $gte: daysAgo(180) } } },
+          { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } }, total: { $sum: "$amount" } } },
+          { $sort: { _id: 1 } },
+        ])
+        .toArray(),
+      transactions.countDocuments(),
+    ]);
+
+    const roleMap = Object.fromEntries(roles.map((r) => [r._id, r.count]));
+    const itemCounts = statusCounts(items, ITEM_STATUSES);
+    res.json({
+      success: true,
+      stats: {
+        totalUsers: sumValues(roleMap),
+        totalVendors: roleMap.vendor || 0,
+        totalCustomers: roleMap.customer || 0,
+        totalAdmins: roleMap.admin || 0,
+        totalMenuItems: sumValues(itemCounts),
+        pendingMenuItems: itemCounts.pending,
+        itemsByStatus: itemCounts,
+        totalTransactions,
+        totalRevenue: revenue?.total || 0,
+        revenueByMonth: monthly.map((m) => ({ month: m._id, total: m.total })),
+      },
+    });
+  })
+);
+
+app.use("/api/stats", statsRouter);
+
 /* =====================================================
    >>> NEW ROUTES GO ABOVE THIS LINE <<<
    (the 404 handler and error handler must stay last)
