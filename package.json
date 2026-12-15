@@ -1,11 +1,14 @@
 {
   "name": "pizzahub-server",
   "version": "1.0.0",
-  "description": "echo \"# pizzahub-server\" >> README.md\r git init\r git add README.md\r git commit -m \"first commit\"\r git branch -M main\r git remote add origin https://github.com/NeoPhyt000/pizzahub-server.git\r git push -u origin main",
+  "description": "Express API for PizzaHub, a pizza ordering and delivery platform",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-        "make:admin": "node make-admin.js"
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "make:admin": "node admin.js",
+    "seed:demo": "node seed.js",
+    "seed:demo:clear": "node seed.js --clear"
   },
   "repository": {
     "type": "git",
@@ -28,7 +31,6 @@
     "mongodb": "^7.10.0",
     "multer": "^2.5.0",
     "stripe": "^23.3.0",
-    "zo": "^0.0.2",
     "zod": "^4.6.7"
   }
 }

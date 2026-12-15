@@ -5,7 +5,7 @@ import jwt from "jsonwebtoken";
 import { MongoClient, ObjectId } from "mongodb";
 import { z, ZodError } from "zod";
 import multer from "multer";
-import rateLimit from "express-rate-limit";
+import { rateLimit } from "express-rate-limit";
 import Stripe from "stripe";
 
 /* =====================================================
@@ -95,8 +95,8 @@ const validate =
     }
     const result = schema.safeParse(data);
     if (!result.success) return next(result.error);
-        if (source === "query") {
-      
+    if (source === "query") {
+      // req.query is a getter in Express 5, so it has to be redefined
       Object.defineProperty(req, "query", { value: result.data, writable: true, configurable: true, enumerable: true });
     } else {
       req[source] = result.data;
@@ -292,6 +292,9 @@ const invoiceSubscriptionId = (invoice) => {
   return typeof s === "string" ? s : s?.id;
 };
 
+// After a re-subscribe, late events of the OLD subscription must not touch the new one
+const isStaleSubscription = (vendor, sub) => !!vendor.stripeSubscriptionId && vendor.stripeSubscriptionId !== sub.id;
+
 async function findVendor(vendorId) {
   if (!/^[a-f0-9]{24}$/i.test(String(vendorId || ""))) return null;
   return collections().users.findOne({ _id: new ObjectId(vendorId) });
@@ -301,8 +304,13 @@ async function findVendor(vendorId) {
 async function recordTransaction(doc) {
   const { transactions } = collections();
   const key = doc.stripeSessionId ? { stripeSessionId: doc.stripeSessionId } : { stripeInvoiceId: doc.stripeInvoiceId };
-  if (await transactions.findOne(key)) return;
-  await transactions.insertOne({ ...doc, createdAt: new Date() });
+  const existing = await transactions.findOne(key);
+  if (!existing) {
+    await transactions.insertOne({ ...doc, createdAt: new Date() });
+  } else if (existing.status === "failed" && doc.status === "paid") {
+    // Stripe retried a failed invoice and it went through
+    await transactions.updateOne({ _id: existing._id }, { $set: { status: "paid", amount: doc.amount, updatedAt: new Date() } });
+  }
 }
 
 const webhookHandlers = {
@@ -383,7 +391,7 @@ const webhookHandlers = {
   // Cancel-at-period-end switched on/off or the period changed
   async "customer.subscription.updated"(sub) {
     const vendor = await findVendor(sub.metadata?.vendorId);
-    if (!vendor || sub.status !== "active") return;
+    if (!vendor || sub.status !== "active" || isStaleSubscription(vendor, sub)) return;
     await collections().users.updateOne(
       { _id: vendor._id },
       { $set: { subscriptionCancelAtPeriodEnd: !!sub.cancel_at_period_end, subscriptionExpiresAt: periodEnd(sub) } }
@@ -393,7 +401,7 @@ const webhookHandlers = {
   // Subscription fully ended -> back to Free, extra items are hidden
   async "customer.subscription.deleted"(sub) {
     const vendor = await findVendor(sub.metadata?.vendorId);
-    if (!vendor) return;
+    if (!vendor || isStaleSubscription(vendor, sub)) return;
     const { users } = collections();
     await users.updateOne(
       { _id: vendor._id },
@@ -532,7 +540,7 @@ const imgbbUrl = z
   .url()
   .refine((u) => {
     try {
-      return new URL(u).hostname.endsWith("ibb.co");
+      return /(^|\.)ibb\.co$/.test(new URL(u).hostname);
     } catch {
       return false;
     }
@@ -540,9 +548,9 @@ const imgbbUrl = z
 
 const menuItemSchema = z.object({
   itemName: z.string().trim().min(3, "Item name must be at least 3 characters").max(80),
-  category: z.enum(CATEGORIES, { errorMap: () => ({ message: "Choose a valid category" }) }),
+  category: z.enum(CATEGORIES, { error: "Choose a valid category" }),
   description: z.string().trim().min(10, "Description must be at least 10 characters").max(1000),
-  price: z.coerce.number({ invalid_type_error: "Price must be a number" }).positive("Price must be greater than 0").max(100000),
+  price: z.coerce.number({ error: "Price must be a number" }).positive("Price must be greater than 0").max(100000),
   location: z.string().trim().min(2, "Location is required").max(80),
   images: z.array(imgbbUrl).min(1, "At least one image is required").max(5),
 });
@@ -606,7 +614,7 @@ menuRouter.get(
   "/featured",
   asyncHandler(async (req, res) => {
     const { menuItems } = collections();
-    const limit = Math.min(Number(req.query.limit) || 6, 12);
+    const limit = Math.min(Math.max(Math.trunc(Number(req.query.limit)) || 6, 1), 12);
     const items = await menuItems
       .aggregate([
         { $match: { status: "approved" } },
@@ -653,8 +661,8 @@ menuRouter.get(
     const { menuItems } = collections();
     await enforceFreeLimit(req.user);
 
-    const page = Math.max(Number(req.query.page) || 1, 1);
-    const limit = Math.min(Math.max(Number(req.query.limit) || 12, 1), 50);
+    const page = Math.max(Math.trunc(Number(req.query.page)) || 1, 1);
+    const limit = Math.min(Math.max(Math.trunc(Number(req.query.limit)) || 12, 1), 50);
     const filter = { vendorId: req.user._id };
     if (req.query.status) filter.status = String(req.query.status);
     if (req.query.q) filter.itemName = new RegExp(escapeRegex(String(req.query.q)), "i");
@@ -722,7 +730,7 @@ menuRouter.put(
 
     await menuItems.updateOne(
       { _id, vendorId: req.user._id },
-      { $set: { ...req.body, status: "pending", updatedAt: new Date() }, $unset: { deactivatedByPlan: "" } }
+      { $set: { ...req.body, status: "pending", updatedAt: new Date() }, $unset: { deactivatedByPlan: "", approvedAt: "" } }
     );
     res.json({ success: true, message: "Item updated and sent for review" });
   })
@@ -1201,7 +1209,11 @@ adminRouter.patch(
     const set = { status, updatedAt: new Date(), reviewedBy: req.user._id };
     if (status === "approved") set.approvedAt = new Date();
 
-    const { matchedCount } = await menuItems.updateOne({ _id }, { $set: set, $unset: { deactivatedByPlan: "" } });
+    const unset = { deactivatedByPlan: "" };
+    // Without this, hide + show would bring a rejected or re-reviewed item back as approved
+    if (status === "rejected" || status === "pending") unset.approvedAt = "";
+
+    const { matchedCount } = await menuItems.updateOne({ _id }, { $set: set, $unset: unset });
     if (!matchedCount) throw new ApiError(404, "Menu item not found");
     res.json({ success: true, message: `Item marked as ${status}`, status });
   })
