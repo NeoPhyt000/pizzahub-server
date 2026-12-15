@@ -323,6 +323,11 @@ const webhookHandlers = {
     const subscriptionId = typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
     const sub = await stripe.subscriptions.retrieve(subscriptionId);
 
+    // A lapsed older subscription must not keep retrying payments next to the new one
+    if (vendor.stripeSubscriptionId && vendor.stripeSubscriptionId !== subscriptionId) {
+      await stripe.subscriptions.cancel(vendor.stripeSubscriptionId).catch(() => {});
+    }
+
     await collections().users.updateOne(
       { _id: vendor._id },
       {
@@ -1210,8 +1215,8 @@ adminRouter.patch(
     if (status === "approved") set.approvedAt = new Date();
 
     const unset = { deactivatedByPlan: "" };
-    // Without this, hide + show would bring a rejected or re-reviewed item back as approved
-    if (status === "rejected" || status === "pending") unset.approvedAt = "";
+    // Once an admin takes an item down, the vendor cannot bring it back without a new review
+    if (status !== "approved") unset.approvedAt = "";
 
     const { matchedCount } = await menuItems.updateOne({ _id }, { $set: set, $unset: unset });
     if (!matchedCount) throw new ApiError(404, "Menu item not found");
@@ -1227,6 +1232,45 @@ adminRouter.delete(
     const { deletedCount } = await menuItems.deleteOne({ _id: toObjectId(req.params.id, "Menu item not found") });
     if (!deletedCount) throw new ApiError(404, "Menu item not found");
     res.json({ success: true, message: "Menu item deleted" });
+  })
+);
+
+// GET /api/admin/transactions?q=&status=&page=&limit=  (read only: there is no route that edits a payment)
+adminRouter.get(
+  "/transactions",
+  validate(
+    z.object({ q: z.string().trim().max(80).optional(), status: z.enum(["paid", "failed"]).optional(), ...adminPage }),
+    "query"
+  ),
+  asyncHandler(async (req, res) => {
+    const { transactions } = collections();
+    const { q, status, page, limit } = req.query;
+
+    const after = [];
+    if (q) {
+      const rx = new RegExp(escapeRegex(q), "i");
+      after.push({ $match: { $or: [{ "vendor.name": rx }, { "vendor.email": rx }, { "vendor.businessName": rx }] } });
+    }
+
+    const [result] = await transactions
+      .aggregate([
+        { $match: status ? { status } : {} },
+        ...lookupUser("vendorId", "vendor"),
+        ...after,
+        {
+          $facet: {
+            items: [
+              { $sort: { createdAt: -1 } },
+              { $skip: (page - 1) * limit },
+              { $limit: limit },
+              { $project: { id: "$_id", plan: 1, amount: 1, currency: 1, status: 1, createdAt: 1, vendor: 1 } },
+            ],
+            total: [{ $count: "count" }],
+          },
+        },
+      ])
+      .toArray();
+    res.json({ success: true, items: result.items, ...pageMeta(result.total[0]?.count || 0, page, limit) });
   })
 );
 
@@ -1304,6 +1348,7 @@ statsRouter.get(
         ordersLast7Days: fillDays(perDay, 7),
         plan: isPremium(req.user) ? "premium" : "free",
         subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+        cancelAtPeriodEnd: !!req.user.subscriptionCancelAtPeriodEnd,
         freeLimit: FREE_ACTIVE_LIMIT,
       },
     });
@@ -1408,8 +1453,13 @@ paymentsRouter.post(
   "/create-checkout-session",
   asyncHandler(async (req, res) => {
     const user = req.user;
-    if (isPremium(user) && !user.subscriptionCancelAtPeriodEnd) {
-      throw new ApiError(409, "You already have an active Premium subscription");
+    if (isPremium(user)) {
+      throw new ApiError(
+        409,
+        user.subscriptionCancelAtPeriodEnd
+          ? "Your Premium plan is still active. Resume it instead of paying again."
+          : "You already have an active Premium subscription"
+      );
     }
 
     let session;
@@ -1447,6 +1497,37 @@ paymentsRouter.post(
   })
 );
 
+// PATCH /api/payments/subscription  { cancelAtPeriodEnd: true | false }
+// true = stop renewing but keep Premium until the paid period ends, false = resume
+paymentsRouter.patch(
+  "/subscription",
+  validate(z.object({ cancelAtPeriodEnd: z.boolean() })),
+  asyncHandler(async (req, res) => {
+    const { users } = collections();
+    const user = req.user;
+    if (!isPremium(user) || !user.stripeSubscriptionId) throw new ApiError(400, "You have no active Stripe subscription");
+
+    let sub;
+    try {
+      sub = await getStripe().subscriptions.update(user.stripeSubscriptionId, {
+        cancel_at_period_end: req.body.cancelAtPeriodEnd,
+      });
+    } catch (err) {
+      console.error("Stripe subscription update error:", err.message);
+      throw new ApiError(502, "Could not update your subscription. Please try again.");
+    }
+
+    await users.updateOne(
+      { _id: user._id },
+      { $set: { subscriptionCancelAtPeriodEnd: !!sub.cancel_at_period_end, updatedAt: new Date() } }
+    );
+    res.json({
+      success: true,
+      message: sub.cancel_at_period_end ? "Subscription cancelled. Premium stays until the period ends." : "Subscription resumed",
+    });
+  })
+);
+
 // GET /api/payments/session/:sessionId
 // Read-only check for the success page. It NEVER activates Premium: only the webhook does.
 paymentsRouter.get(
@@ -1474,6 +1555,7 @@ paymentsRouter.get(
         plan: isPremium(u) ? "premium" : "free",
         expiresAt: u.subscriptionExpiresAt || null,
         cancelAtPeriodEnd: !!u.subscriptionCancelAtPeriodEnd,
+        canManage: isPremium(u) && !!u.stripeSubscriptionId,
         activeItems: await activeItemCount(u._id),
         freeLimit: FREE_ACTIVE_LIMIT,
         priceCents: premiumPriceCents(),
